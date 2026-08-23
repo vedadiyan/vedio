@@ -438,7 +438,7 @@ func Resolve[T any](opts ...Option) (T, error) {
 	return Zero[T](), ErrTypeMismatch
 }
 
-func ResolveAnnonymous[T any](opts ...Option) (T, error) {
+func ResolveAnnonymousTo[T any](opts ...Option) (T, error) {
 	rc := &resolutionContext{}
 	rc.name = Default
 	for _, opt := range opts {
@@ -452,6 +452,19 @@ func ResolveAnnonymous[T any](opts ...Option) (T, error) {
 		return out, nil
 	}
 	return Zero[T](), ErrTypeMismatch
+}
+
+func ResolveAnnonymous(opts ...Option) (any, error) {
+	rc := &resolutionContext{}
+	rc.name = Default
+	for _, opt := range opts {
+		opt(rc)
+	}
+	val, err := resolve(annonymousType, rc.name, rc)
+	if err != nil {
+		return nil, err
+	}
+	return val, nil
 }
 
 func get(typ reflect.Type, name string) (resolver, bool) {
