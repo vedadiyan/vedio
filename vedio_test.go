@@ -180,7 +180,7 @@ func Test_resolve(t *testing.T) {
 	type testCase struct {
 		name    string
 		typ     reflect.Type
-		opts    []ResolutionOption
+		opts    []Option
 		want    any
 		wantErr bool
 	}
@@ -212,7 +212,7 @@ func Test_resolve(t *testing.T) {
 
 	tests := []testCase{
 		{"correct usage - simple", correctKey, nil, true, false},
-		{"correct usage - scoped", scopedKey, []ResolutionOption{WithScope(NewScope())}, true, false},
+		{"correct usage - scoped", scopedKey, []Option{WithScope(NewScope())}, true, false},
 		{"correct usage - expected error", errorKey, nil, nil, true},
 		{"wrong usage - unresolved type", incorrectKey, nil, nil, true},
 	}

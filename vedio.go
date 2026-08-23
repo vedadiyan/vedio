@@ -17,16 +17,15 @@ type (
 		typ       reflect.Type
 		name      string
 		lifeCycle LifeCycle
-		generator func(*resolutionContext) (any, error)
+		generator resolver
 	}
 	resolutionContext struct {
 		scope Scoped
 		name  string
 	}
-	LifeCycle          int
-	RegistrationOption func(*registrationContext)
-	ResolutionOption   func(*resolutionContext)
-	Scoped             interface {
+	LifeCycle int
+	Option    func(OptionSetter)
+	Scoped    interface {
 		ID() string
 		OnClose(func())
 		Closed() bool
@@ -41,6 +40,9 @@ type (
 	Named[T any, N ~string] struct {
 		Value T
 		alias N
+	}
+	OptionSetter interface {
+		Set(key string, value any) error
 	}
 )
 
@@ -80,35 +82,87 @@ func (err VedioError) Error() string {
 	return string(err)
 }
 
-func WithLifeCycle(lifeCycle LifeCycle) RegistrationOption {
-	return func(rc *registrationContext) {
-		rc.lifeCycle = lifeCycle
-	}
-}
+func (o *registrationContext) Set(key string, value any) error {
+	switch key {
+	case "name":
+		{
+			val, ok := value.(string)
+			if !ok {
+				return ErrTypeMismatch
+			}
+			o.name = val
+		}
+	case "lifecyle":
+		{
+			val, ok := value.(LifeCycle)
+			if !ok {
+				return ErrTypeMismatch
+			}
+			o.lifeCycle = val
 
-func WithGenerator[T any](generator func() (T, error)) RegistrationOption {
-	return func(rc *registrationContext) {
-		rc.generator = func(_ *resolutionContext) (any, error) {
-			return generator()
+		}
+	case "generator":
+		{
+			val, ok := value.(resolver)
+			if !ok {
+				return ErrTypeMismatch
+			}
+			o.generator = val
+
 		}
 	}
+	return nil
 }
 
-func WithName(name string) RegistrationOption {
-	return func(rc *registrationContext) {
-		rc.name = name
+func (o *resolutionContext) Set(key string, value any) error {
+	switch key {
+	case "name":
+		{
+			val, ok := value.(string)
+			if !ok {
+				return ErrTypeMismatch
+			}
+			o.name = val
+		}
+	case "scope":
+		{
+			val, ok := value.(Scoped)
+			if !ok {
+				return ErrTypeMismatch
+			}
+			o.scope = val
+		}
+	}
+	return nil
+}
+
+func WithLifeCycle(lifeCycle LifeCycle) Option {
+	return func(os OptionSetter) {
+		os.Set("lifecyle", lifeCycle)
 	}
 }
 
-func WithNameFor[T any]() RegistrationOption {
-	return func(rc *registrationContext) {
-		rc.name = reflect.TypeFor[T]().Name()
+func WithGenerator[T any](generator func() (T, error)) Option {
+	return func(os OptionSetter) {
+		os.Set("generator", generator)
 	}
 }
 
-func WithScope(scope Scoped) ResolutionOption {
-	return func(rc *resolutionContext) {
-		rc.scope = scope
+func WithName(name string) Option {
+	return func(os OptionSetter) {
+		os.Set("name", name)
+	}
+}
+
+func WithNameFor[T any]() Option {
+	return func(os OptionSetter) {
+		os.Set("name", reflect.TypeFor[T]().Name())
+	}
+}
+
+func WithScope(scope Scoped) Option {
+	return func(os OptionSetter) {
+		os.Set("scope", scope)
 	}
 }
 
@@ -133,7 +187,7 @@ func assertTypeMatch(interfaceType reflect.Type, implementationType reflect.Type
 	return nil
 }
 
-func newRegistrationContext[I any, T any](opts ...RegistrationOption) (*registrationContext, error) {
+func newRegistrationContext[I any, T any](opts ...Option) (*registrationContext, error) {
 	iType := reflect.TypeFor[I]()
 	tType := reflect.TypeFor[T]()
 	if err := assertTypeMatch(iType, tType); err != nil {
@@ -351,7 +405,7 @@ func resolveNamedParam(typp reflect.Type, rc *resolutionContext) (*reflect.Value
 	return &elem, nil
 }
 
-func RegisterFor[T any, R any](opts ...RegistrationOption) error {
+func RegisterFor[T any, R any](opts ...Option) error {
 	r, err := newRegistrationContext[T, R](opts...)
 	if err != nil {
 		return err
@@ -359,15 +413,15 @@ func RegisterFor[T any, R any](opts ...RegistrationOption) error {
 	return r.register()
 }
 
-func Register[T any](opts ...RegistrationOption) error {
+func Register[T any](opts ...Option) error {
 	return RegisterFor[T, T](opts...)
 }
 
-func RegisterAnnonymous[T any](opts ...RegistrationOption) error {
+func RegisterAnnonymous[T any](opts ...Option) error {
 	return RegisterFor[Annonymous, T](opts...)
 }
 
-func Resolve[T any](opts ...ResolutionOption) (T, error) {
+func Resolve[T any](opts ...Option) (T, error) {
 	rc := &resolutionContext{}
 	rc.name = Default
 	for _, opt := range opts {
@@ -384,7 +438,7 @@ func Resolve[T any](opts ...ResolutionOption) (T, error) {
 	return Zero[T](), ErrTypeMismatch
 }
 
-func ResolveAnnonymous[T any](opts ...ResolutionOption) (T, error) {
+func ResolveAnnonymous[T any](opts ...Option) (T, error) {
 	rc := &resolutionContext{}
 	rc.name = Default
 	for _, opt := range opts {
