@@ -1,6 +1,7 @@
 package vedio
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -236,5 +237,32 @@ func Test_resolve(t *testing.T) {
 				t.Errorf("resolve() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestWithGenerator(t *testing.T) {
+	type service func(string) (string, error)
+	failure := errors.New("failure")
+
+	if err := RegisterAnnonymous[service](WithName("generated"), WithGenerator(func() (service, error) {
+		return func(in string) (string, error) { return "hello " + in, nil }, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	fn, err := ResolveAnnonymousTo[service](WithName("generated"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := fn("vedio"); err != nil || out != "hello vedio" {
+		t.Fatalf("out = %q, err = %v", out, err)
+	}
+
+	if err := RegisterAnnonymous[service](WithName("failing"), WithGenerator(func() (service, error) {
+		return nil, failure
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveAnnonymous(WithName("failing")); !errors.Is(err, failure) {
+		t.Fatalf("err = %v, want %v", err, failure)
 	}
 }

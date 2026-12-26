@@ -1,3 +1,10 @@
+// Package vedio is a dependency injection container.
+//
+// Types are registered with a name and a life cycle, and resolved by the
+// interface or type they were registered for. A type is created by calling its
+// Init method, whose parameters are resolved from the container, or by a
+// generator. There is one container for the whole program, and it is safe for
+// concurrent use.
 package vedio
 
 import (
@@ -10,78 +17,128 @@ import (
 )
 
 type (
-	Annonymous          struct{}
-	pkgReference        any
-	resolver            func(*resolutionContext) (any, error)
+	// Annonymous is the type under which services are registered that are only
+	// identified by their name.
+	Annonymous struct{}
+	// pkgReference is used to find the path of this package.
+	pkgReference any
+	// resolver returns an instance of a registered type.
+	resolver func(*resolutionContext) (any, error)
+	// registrationContext collects the settings of a registration.
 	registrationContext struct {
 		typ       reflect.Type
 		name      string
 		lifeCycle LifeCycle
 		generator resolver
 	}
+	// resolutionContext collects the settings for resolving a type.
 	resolutionContext struct {
 		scope Scoped
 		name  string
 	}
+	// LifeCycle determines how long an instance is reused.
 	LifeCycle int
-	Option    func(OptionSetter)
-	Scoped    interface {
+	// Option configures a registration or a resolution. An option that does not
+	// apply to the operation is ignored.
+	Option func(OptionSetter)
+	// Scoped is a scope that shares instances with the SCOPED life cycle.
+	Scoped interface {
+		// ID returns the unique ID of the scope.
 		ID() string
+		// OnClose adds a function that is called when the scope is closed.
 		OnClose(func())
+		// Closed returns whether the scope was closed.
 		Closed() bool
+		// Close ends the scope and forgets its instances.
 		Close()
 	}
+	// Scope is the implementation of Scoped returned by NewScope.
 	Scope struct {
 		id        string
 		callBacks []func()
 		closed    atomic.Bool
 	}
-	VedioError              string
+	// VedioError is a constant error of this package.
+	VedioError string
+	// Named is a parameter of an Init method that requests the T registered under a
+	// certain name. The name is the name of the type N.
 	Named[T any, N ~string] struct {
+		// Value is the resolved instance.
 		Value T
 		alias N
 	}
+	// OptionSetter receives the values of options.
 	OptionSetter interface {
+		// Set stores value under key. It returns ErrTypeMismatch if value has the wrong
+		// type, and ignores unknown keys.
 		Set(key string, value any) error
 	}
 )
 
 const (
+	// SINGLETON creates one instance and always returns it. An error is kept in the
+	// same way. It is the default.
 	SINGLETON LifeCycle = iota
+	// TRANSIENT creates a new instance each time.
 	TRANSIENT
+	// SCOPED creates one instance for each scope. The type can only be resolved
+	// with WithScope.
 	SCOPED
 
-	ErrTypeNotFound      VedioError = "type could not be found"
-	ErrNilType           VedioError = "nil type detected"
+	// ErrTypeNotFound is returned if nothing is registered for a type and a name.
+	ErrTypeNotFound VedioError = "type could not be found"
+	// ErrNilType is returned if a type is nil.
+	ErrNilType VedioError = "nil type detected"
+	// ErrExpectationFailed is returned if a type cannot be used as intended, such
+	// as an interface as an implementation.
 	ErrExpectationFailed VedioError = "expectation failed"
-	ErrInvalidOperation  VedioError = "invalid operation"
-	ErrDuplicateType     VedioError = "duplicate type registration"
-	ErrTypeMismatch      VedioError = "type mismatch"
-	ErrUnsupportedType   VedioError = "type does not implement `Init` method"
-	ErrClosedScope       VedioError = "attempt to resolve type on a closed scope"
+	// ErrInvalidOperation is returned if a scoped type is resolved without a scope.
+	ErrInvalidOperation VedioError = "invalid operation"
+	// ErrDuplicateType is returned if the name is already registered for the type.
+	ErrDuplicateType VedioError = "duplicate type registration"
+	// ErrTypeMismatch is returned if an instance or implementation does not have
+	// the requested type.
+	ErrTypeMismatch VedioError = "type mismatch"
+	// ErrUnsupportedType is returned if a type has neither an Init method nor a
+	// generator.
+	ErrUnsupportedType VedioError = "type does not implement `Init` method"
+	// ErrClosedScope is returned if a type is resolved with a closed scope.
+	ErrClosedScope VedioError = "attempt to resolve type on a closed scope"
 
+	// Default is the name used if none is given.
 	Default string = "default"
 )
 
 var (
+	// AllowDuplicateRegistration lets a registration replace an earlier one with
+	// the same type and name. Set it before the container is used.
 	AllowDuplicateRegistration = false
-	AllowReadWithNoLock        = false
+	// AllowReadWithNoLock resolves types without locking the container. This is
+	// only safe if nothing is registered any more once types are resolved.
+	AllowReadWithNoLock = false
 
+	// container maps types and names to their resolvers.
 	container map[reflect.Type]map[string]resolver
-	mut       sync.RWMutex
+	// mut protects container.
+	mut sync.RWMutex
 
-	pkgPath        = reflect.TypeFor[pkgReference]().PkgPath()
+	// pkgPath is the path of this package.
+	pkgPath = reflect.TypeFor[pkgReference]().PkgPath()
+	// annonymousType is the type of Annonymous.
 	annonymousType = reflect.TypeFor[Annonymous]()
 )
 
+// init creates the container.
 func init() {
 	container = make(map[reflect.Type]map[string]resolver)
 }
 
+// Error returns the message.
 func (err VedioError) Error() string {
 	return string(err)
 }
 
+// Set stores an option of a registration.
 func (o *registrationContext) Set(key string, value any) error {
 	switch key {
 	case "name":
@@ -114,6 +171,7 @@ func (o *registrationContext) Set(key string, value any) error {
 	return nil
 }
 
+// Set stores an option of a resolution.
 func (o *resolutionContext) Set(key string, value any) error {
 	switch key {
 	case "name":
@@ -136,36 +194,46 @@ func (o *resolutionContext) Set(key string, value any) error {
 	return nil
 }
 
+// WithLifeCycle sets the life cycle of a registration.
 func WithLifeCycle(lifeCycle LifeCycle) Option {
 	return func(os OptionSetter) {
 		os.Set("lifecyle", lifeCycle)
 	}
 }
 
+// WithGenerator creates instances by calling generator instead of an Init
+// method.
 func WithGenerator[T any](generator func() (T, error)) Option {
 	return func(os OptionSetter) {
-		os.Set("generator", generator)
+		os.Set("generator", resolver(func(*resolutionContext) (any, error) {
+			return generator()
+		}))
 	}
 }
 
+// WithName sets the name to register or resolve.
 func WithName(name string) Option {
 	return func(os OptionSetter) {
 		os.Set("name", name)
 	}
 }
 
+// WithNameFor uses the name of the type T, as Named does.
 func WithNameFor[T any]() Option {
 	return func(os OptionSetter) {
 		os.Set("name", reflect.TypeFor[T]().Name())
 	}
 }
 
+// WithScope sets the scope for resolving a type with the SCOPED life cycle.
 func WithScope(scope Scoped) Option {
 	return func(os OptionSetter) {
 		os.Set("scope", scope)
 	}
 }
 
+// assertTypeMatch returns an error if implementationType cannot be registered
+// for interfaceType. Every type can be registered for Annonymous.
 func assertTypeMatch(interfaceType reflect.Type, implementationType reflect.Type) error {
 	if interfaceType == annonymousType {
 		return nil
@@ -187,6 +255,8 @@ func assertTypeMatch(interfaceType reflect.Type, implementationType reflect.Type
 	return nil
 }
 
+// newRegistrationContext returns the settings for registering T for I. Without
+// a generator, it finds the Init method of T.
 func newRegistrationContext[I any, T any](opts ...Option) (*registrationContext, error) {
 	iType := reflect.TypeFor[I]()
 	tType := reflect.TypeFor[T]()
@@ -220,6 +290,7 @@ func newRegistrationContext[I any, T any](opts ...Option) (*registrationContext,
 	return out, nil
 }
 
+// createSingleton returns a resolver for the SINGLETON life cycle.
 func (r *registrationContext) createSingleton() resolver {
 	var (
 		once sync.Once
@@ -234,12 +305,14 @@ func (r *registrationContext) createSingleton() resolver {
 	}
 }
 
+// createTransient returns a resolver for the TRANSIENT life cycle.
 func (r *registrationContext) createTransient() resolver {
 	return func(rc *resolutionContext) (any, error) {
 		return r.generator(rc)
 	}
 }
 
+// createScoped returns a resolver for the SCOPED life cycle.
 func (r *registrationContext) createScoped() resolver {
 	var instanceManager sync.Map
 	return func(rc *resolutionContext) (any, error) {
@@ -266,6 +339,7 @@ func (r *registrationContext) createScoped() resolver {
 	}
 }
 
+// register adds the registration to the container.
 func (r *registrationContext) register() error {
 	switch r.lifeCycle {
 	case SINGLETON:
@@ -284,16 +358,20 @@ func (r *registrationContext) register() error {
 	return nil
 }
 
+// NewScope returns an open scope. Close it when it is no longer needed.
 func NewScope() Scoped {
 	return &Scope{
 		id: uuid.New().String(),
 	}
 }
 
+// ID returns the unique ID of the scope.
 func (scope *Scope) ID() string {
 	return scope.id
 }
 
+// OnClose adds a function that is called when the scope is closed. It does
+// nothing if the scope is already closed.
 func (scope *Scope) OnClose(fn func()) {
 	if scope.closed.Load() {
 		return
@@ -301,6 +379,8 @@ func (scope *Scope) OnClose(fn func()) {
 	scope.callBacks = append(scope.callBacks, fn)
 }
 
+// Close ends the scope and calls the functions added with OnClose. Further
+// calls do nothing.
 func (scope *Scope) Close() {
 	if !scope.closed.CompareAndSwap(false, true) {
 		return
@@ -311,10 +391,13 @@ func (scope *Scope) Close() {
 	scope.callBacks = nil
 }
 
+// Closed returns whether the scope was closed.
 func (scope *Scope) Closed() bool {
 	return scope.closed.Load()
 }
 
+// instantiate creates a value and calls its Init method with parameters from
+// the container. If the last result of Init is an error, it is returned.
 func instantiate(method reflect.Method, rc *resolutionContext) (any, error) {
 	typ := method.Type
 	errN := -1
@@ -367,6 +450,7 @@ func instantiate(method reflect.Method, rc *resolutionContext) (any, error) {
 	return val.Interface(), nil
 }
 
+// resolve returns the instance registered for typ and name.
 func resolve(typ reflect.Type, name string, rc *resolutionContext) (any, error) {
 	fn, ok := get(typ, name)
 	if !ok {
@@ -379,10 +463,13 @@ func resolve(typ reflect.Type, name string, rc *resolutionContext) (any, error) 
 	return val, nil
 }
 
+// resolveDefault returns the instance registered for typ under the default
+// name.
 func resolveDefault(typ reflect.Type, rc *resolutionContext) (any, error) {
 	return resolve(typ, Default, rc)
 }
 
+// resolveNamedParam returns a Named parameter with its value.
 func resolveNamedParam(typp reflect.Type, rc *resolutionContext) (*reflect.Value, error) {
 	const valueFieldName = "Value"
 	const aliasFieldName = "alias"
@@ -405,6 +492,8 @@ func resolveNamedParam(typp reflect.Type, rc *resolutionContext) (*reflect.Value
 	return &elem, nil
 }
 
+// RegisterFor registers R as the implementation of T. R needs an Init method,
+// unless a generator is given.
 func RegisterFor[T any, R any](opts ...Option) error {
 	r, err := newRegistrationContext[T, R](opts...)
 	if err != nil {
@@ -413,14 +502,18 @@ func RegisterFor[T any, R any](opts ...Option) error {
 	return r.register()
 }
 
+// Register registers T for itself.
 func Register[T any](opts ...Option) error {
 	return RegisterFor[T, T](opts...)
 }
 
+// RegisterAnnonymous registers T by its name only. Resolve it with
+// ResolveAnnonymous or ResolveAnnonymousTo.
 func RegisterAnnonymous[T any](opts ...Option) error {
 	return RegisterFor[Annonymous, T](opts...)
 }
 
+// Resolve returns the instance registered for T.
 func Resolve[T any](opts ...Option) (T, error) {
 	rc := &resolutionContext{}
 	rc.name = Default
@@ -438,6 +531,8 @@ func Resolve[T any](opts ...Option) (T, error) {
 	return Zero[T](), ErrTypeMismatch
 }
 
+// ResolveAnnonymousTo returns the instance registered with RegisterAnnonymous.
+// It returns ErrTypeMismatch if it is not a T.
 func ResolveAnnonymousTo[T any](opts ...Option) (T, error) {
 	rc := &resolutionContext{}
 	rc.name = Default
@@ -454,6 +549,8 @@ func ResolveAnnonymousTo[T any](opts ...Option) (T, error) {
 	return Zero[T](), ErrTypeMismatch
 }
 
+// ResolveAnnonymous returns the instance registered with RegisterAnnonymous,
+// whatever its type is.
 func ResolveAnnonymous(opts ...Option) (any, error) {
 	rc := &resolutionContext{}
 	rc.name = Default
@@ -467,6 +564,7 @@ func ResolveAnnonymous(opts ...Option) (any, error) {
 	return val, nil
 }
 
+// get returns the resolver for typ and name.
 func get(typ reflect.Type, name string) (resolver, bool) {
 	if !AllowReadWithNoLock {
 		mut.RLock()
@@ -481,6 +579,7 @@ func get(typ reflect.Type, name string) (resolver, bool) {
 	return out, ok
 }
 
+// set stores the resolver for typ and name.
 func set(typ reflect.Type, name string, rslvr resolver) error {
 	mut.Lock()
 	defer mut.Unlock()
@@ -498,10 +597,12 @@ func set(typ reflect.Type, name string, rslvr resolver) error {
 	return nil
 }
 
+// isNamedParam returns whether typ is an instance of Named.
 func isNamedParam(typ reflect.Type) bool {
 	return typ.PkgPath() == pkgPath && strings.HasPrefix(typ.Name(), "Named[")
 }
 
+// Zero returns the zero value of T.
 func Zero[T any]() T {
 	var zero T
 	return zero
