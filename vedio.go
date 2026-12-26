@@ -9,6 +9,8 @@ package vedio
 
 import (
 	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,10 +28,23 @@ type (
 	resolver func(*resolutionContext) (any, error)
 	// registrationContext collects the settings of a registration.
 	registrationContext struct {
-		typ       reflect.Type
-		name      string
-		lifeCycle LifeCycle
-		generator resolver
+		typ          reflect.Type
+		name         string
+		lifeCycle    LifeCycle
+		generator    resolver
+		dependencies []dependency
+	}
+	// dependency is a parameter of an Init method, given by its type and name in the
+	// container.
+	dependency struct {
+		typ  reflect.Type
+		name string
+	}
+	// scopedInstance is the instance of a scope, or the error of creating it.
+	scopedInstance struct {
+		once sync.Once
+		val  any
+		err  error
 	}
 	// resolutionContext collects the settings for resolving a type.
 	resolutionContext struct {
@@ -56,7 +71,7 @@ type (
 	Scope struct {
 		id        string
 		callBacks []func()
-		closed    atomic.Bool
+		state     atomic.Uint32
 	}
 	// VedioError is a constant error of this package.
 	VedioError string
@@ -102,8 +117,18 @@ const (
 	// ErrUnsupportedType is returned if a type has neither an Init method nor a
 	// generator.
 	ErrUnsupportedType VedioError = "type does not implement `Init` method"
+	// ErrCircularDependency is returned if the parameters of an Init method lead back
+	// to the type it belongs to.
+	ErrCircularDependency VedioError = "circular dependency"
 	// ErrClosedScope is returned if a type is resolved with a closed scope.
 	ErrClosedScope VedioError = "attempt to resolve type on a closed scope"
+
+	// scopeOpen is the state of a scope that can be used.
+	scopeOpen uint32 = 0
+	// scopeBusy is the state of a scope while a function is added.
+	scopeBusy uint32 = 1
+	// scopeClosed is the state of a scope that was closed.
+	scopeClosed uint32 = 2
 
 	// Default is the name used if none is given.
 	Default string = "default"
@@ -119,7 +144,11 @@ var (
 
 	// container maps types and names to their resolvers.
 	container map[reflect.Type]map[string]resolver
-	// mut protects container.
+	// dependencies holds the parameters of the Init methods in the container.
+	dependencies map[dependency][]dependency
+	// version is the number of registrations.
+	version atomic.Uint64
+	// mut protects container and dependencies.
 	mut sync.RWMutex
 
 	// pkgPath is the path of this package.
@@ -131,6 +160,7 @@ var (
 // init creates the container.
 func init() {
 	container = make(map[reflect.Type]map[string]resolver)
+	dependencies = make(map[dependency][]dependency)
 }
 
 // Error returns the message.
@@ -282,6 +312,7 @@ func newRegistrationContext[I any, T any](opts ...Option) (*registrationContext,
 				return nil, ErrUnsupportedType
 			}
 		}
+		out.dependencies = dependenciesOf(fn.Type)
 		out.generator = func(rc *resolutionContext) (any, error) {
 			return instantiate(fn, rc)
 		}
@@ -299,6 +330,9 @@ func (r *registrationContext) createSingleton() resolver {
 	)
 	return func(rc *resolutionContext) (any, error) {
 		once.Do(func() {
+			if err = r.checkDependencies(); err != nil {
+				return
+			}
 			val, err = r.generator(rc)
 		})
 		return val, err
@@ -307,14 +341,28 @@ func (r *registrationContext) createSingleton() resolver {
 
 // createTransient returns a resolver for the TRANSIENT life cycle.
 func (r *registrationContext) createTransient() resolver {
+	if len(r.dependencies) == 0 {
+		return func(rc *resolutionContext) (any, error) {
+			return r.generator(rc)
+		}
+	}
+
+	// The dependencies only have to be checked again after a registration.
+	var checked atomic.Uint64
 	return func(rc *resolutionContext) (any, error) {
+		if current := version.Load(); checked.Load() != current {
+			if err := r.checkDependencies(); err != nil {
+				return nil, err
+			}
+			checked.Store(current)
+		}
 		return r.generator(rc)
 	}
 }
 
 // createScoped returns a resolver for the SCOPED life cycle.
 func (r *registrationContext) createScoped() resolver {
-	var instanceManager sync.Map
+	instances := new(sync.Map)
 	return func(rc *resolutionContext) (any, error) {
 		if rc == nil || rc.scope == nil {
 			return nil, ErrInvalidOperation
@@ -322,21 +370,67 @@ func (r *registrationContext) createScoped() resolver {
 		if rc.scope.Closed() {
 			return nil, ErrClosedScope
 		}
-		val, _ := instanceManager.LoadOrStore(rc.scope.ID(), sync.OnceValue(func() func() (any, error) {
-			rc.scope.OnClose(func() {
-				instanceManager.Delete(rc.scope.ID())
-			})
-			gen, err := r.generator(rc)
-			return func() (any, error) {
-				return gen, err
-			}
-		}))
 
-		if val, ok := val.(func() func() (any, error)); ok {
-			return val()()
+		var id any = rc.scope.ID()
+		val, ok := instances.Load(id)
+		if !ok {
+			val, _ = instances.LoadOrStore(id, new(scopedInstance))
 		}
-		return nil, ErrExpectationFailed
+		instance, ok := val.(*scopedInstance)
+		if !ok {
+			return nil, ErrExpectationFailed
+		}
+		instance.once.Do(func() {
+			// This is the result of later calls if the generator panics.
+			instance.err = ErrExpectationFailed
+			instance.val, instance.err = r.createInScope(rc, instances, id)
+		})
+		return instance.val, instance.err
 	}
+}
+
+// createInScope creates the instance of a scope, and removes it from instances when
+// the scope is closed.
+func (r *registrationContext) createInScope(rc *resolutionContext, instances *sync.Map, id any) (any, error) {
+	rc.scope.OnClose(func() {
+		instances.Delete(id)
+	})
+	if rc.scope.Closed() {
+		// The scope may have been closed before the function was added.
+		instances.Delete(id)
+		return nil, ErrClosedScope
+	}
+	if err := r.checkDependencies(); err != nil {
+		return nil, err
+	}
+	return r.generator(rc)
+}
+
+// checkDependencies returns ErrCircularDependency if the type depends on itself.
+// This is checked before the instance is created, because it would never end.
+func (r *registrationContext) checkDependencies() error {
+	if len(r.dependencies) == 0 {
+		return nil
+	}
+
+	mut.RLock()
+	defer mut.RUnlock()
+	self := dependency{typ: r.typ, name: r.name}
+	visited := make(map[dependency]bool)
+	pending := slices.Clone(r.dependencies)
+	for len(pending) != 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if next == self {
+			return ErrCircularDependency
+		}
+		if visited[next] {
+			continue
+		}
+		visited[next] = true
+		pending = append(pending, dependencies[next]...)
+	}
+	return nil
 }
 
 // register adds the registration to the container.
@@ -344,15 +438,15 @@ func (r *registrationContext) register() error {
 	switch r.lifeCycle {
 	case SINGLETON:
 		{
-			return set(r.typ, r.name, r.createSingleton())
+			return set(r.typ, r.name, r.createSingleton(), r.dependencies)
 		}
 	case TRANSIENT:
 		{
-			return set(r.typ, r.name, r.createTransient())
+			return set(r.typ, r.name, r.createTransient(), r.dependencies)
 		}
 	case SCOPED:
 		{
-			return set(r.typ, r.name, r.createScoped())
+			return set(r.typ, r.name, r.createScoped(), r.dependencies)
 		}
 	}
 	return nil
@@ -370,19 +464,32 @@ func (scope *Scope) ID() string {
 	return scope.id
 }
 
+// leaveOpen changes the state of an open scope. It waits while another goroutine
+// adds a function, and returns false if the scope is closed.
+func (scope *Scope) leaveOpen(state uint32) bool {
+	for !scope.state.CompareAndSwap(scopeOpen, state) {
+		if scope.Closed() {
+			return false
+		}
+		runtime.Gosched()
+	}
+	return true
+}
+
 // OnClose adds a function that is called when the scope is closed. It does
 // nothing if the scope is already closed.
 func (scope *Scope) OnClose(fn func()) {
-	if scope.closed.Load() {
+	if !scope.state.CompareAndSwap(scopeOpen, scopeBusy) && !scope.leaveOpen(scopeBusy) {
 		return
 	}
 	scope.callBacks = append(scope.callBacks, fn)
+	scope.state.Store(scopeOpen)
 }
 
 // Close ends the scope and calls the functions added with OnClose. Further
 // calls do nothing.
 func (scope *Scope) Close() {
-	if !scope.closed.CompareAndSwap(false, true) {
+	if !scope.state.CompareAndSwap(scopeOpen, scopeClosed) && !scope.leaveOpen(scopeClosed) {
 		return
 	}
 	for _, cb := range scope.callBacks {
@@ -393,7 +500,24 @@ func (scope *Scope) Close() {
 
 // Closed returns whether the scope was closed.
 func (scope *Scope) Closed() bool {
-	return scope.closed.Load()
+	return scope.state.Load() == scopeClosed
+}
+
+// dependenciesOf returns the parameters of an Init method that are resolved from
+// the container.
+func dependenciesOf(typ reflect.Type) []dependency {
+	var out []dependency
+	for i := 1; i < typ.NumIn(); i++ {
+		in := typ.In(i)
+		if !isNamedParam(in) {
+			out = append(out, dependency{typ: in, name: Default})
+			continue
+		}
+		value, _ := in.FieldByName("Value")
+		alias, _ := in.FieldByName("alias")
+		out = append(out, dependency{typ: value.Type, name: alias.Type.Name()})
+	}
+	return out
 }
 
 // instantiate creates a value and calls its Init method with parameters from
@@ -579,8 +703,8 @@ func get(typ reflect.Type, name string) (resolver, bool) {
 	return out, ok
 }
 
-// set stores the resolver for typ and name.
-func set(typ reflect.Type, name string, rslvr resolver) error {
+// set stores the resolver for typ and name, and the parameters of its Init method.
+func set(typ reflect.Type, name string, rslvr resolver, params []dependency) error {
 	mut.Lock()
 	defer mut.Unlock()
 	val, ok := container[typ]
@@ -594,6 +718,8 @@ func set(typ reflect.Type, name string, rslvr resolver) error {
 		}
 	}
 	val[name] = rslvr
+	dependencies[dependency{typ: typ, name: name}] = params
+	version.Add(1)
 	return nil
 }
 

@@ -1,97 +1,114 @@
 # Vedio
 
-Vedio is a lightweight dependency injection container for Go. It helps you register implementations for interfaces and resolve them with configurable lifecycles such as singleton, transient, and scoped instances.
-
-## Features
-
-- Register interface-to-implementation mappings
-- Support for singleton, transient, and scoped lifecycles
-- Automatic object creation through an `Init` method
-- Dependency injection for constructor-style initialization
-- Optional custom generators and scope-based cleanup
+Vedio is a lightweight dependency injection container for Go. You register implementations for interfaces, and Vedio creates them, passes them to each other, and shares them for as long as you choose.
 
 ## Installation
 
-```bash
-go get github.com/vedadiyan/vedio
-```
+    go get github.com/vedadiyan/vedio
 
-## Quick Start
+## Example
 
-```go
-package main
+    type (
+        Clock   interface{ Now() string }
+        Greeter interface{ Greet() string }
 
-import (
-    "fmt"
+        fixedClock     struct{}
+        englishGreeter struct{ clock Clock }
+    )
 
-    "github.com/vedadiyan/vedio"
-)
+    func (*fixedClock) Init() error { return nil }
 
-type Greeter interface {
-    Greet() string
-}
+    func (*fixedClock) Now() string { return "noon" }
 
-type EnglishGreeter struct{}
-
-func (g *EnglishGreeter) Init() error {
-    return nil
-}
-
-func (g *EnglishGreeter) Greet() string {
-    return "Hello from Vedio"
-}
-
-func main() {
-    _ = vedio.RegisterFor[Greeter, EnglishGreeter]()
-
-    greeter, err := vedio.Resolve[Greeter]()
-    if err != nil {
-        panic(err)
+    // Init receives its parameters from the container.
+    func (g *englishGreeter) Init(clock Clock) error {
+        g.clock = clock
+        return nil
     }
 
-    fmt.Println(greeter.Greet())
-}
-```
+    func (g *englishGreeter) Greet() string { return "Hello, it is " + g.clock.Now() }
 
-## Lifecycle Options
+    func main() {
+        if err := vedio.RegisterFor[Clock, fixedClock](); err != nil {
+            log.Fatal(err)
+        }
+        if err := vedio.RegisterFor[Greeter, englishGreeter](); err != nil {
+            log.Fatal(err)
+        }
 
-By default, registrations use the singleton lifecycle.
+        greeter, err := vedio.Resolve[Greeter]()
+        if err != nil {
+            log.Fatal(err)
+        }
+        fmt.Println(greeter.Greet())
+    }
 
-- `SINGLETON`: one instance is created and reused
-- `TRANSIENT`: a new instance is created on every resolution
-- `SCOPED`: one instance is reused within a specific scope
+## Creating instances
 
-Example:
+An implementation needs an `Init` method that returns an error. Its parameters are resolved from the container.
 
-```go
-_ = vedio.RegisterFor[Greeter, EnglishGreeter](
-    vedio.LifeCycleOpt(vedio.TRANSIENT),
-)
-```
+Use a generator for types without one:
 
-Scoped resolution:
+    err := vedio.Register[*sql.DB](vedio.WithGenerator(func() (*sql.DB, error) {
+        return sql.Open("postgres", address)
+    }))
 
-```go
-scope := vedio.NewScope()
-defer scope.Close()
+## Life cycles
 
-instance, err := vedio.Resolve[Greeter](vedio.ScopeOpt(scope))
-```
+| Life cycle | Instances |
+|---|---|
+| `SINGLETON` | One for the program. This is the default |
+| `TRANSIENT` | A new one each time |
+| `SCOPED` | One for each scope |
 
-## Testing
+    err := vedio.RegisterFor[Greeter, englishGreeter](vedio.WithLifeCycle(vedio.TRANSIENT))
 
-Run the test suite with:
+A scoped type is resolved with a scope:
 
-```bash
-go test ./...
-```
+    scope := vedio.NewScope()
+    defer scope.Close()
+
+    greeter, err := vedio.Resolve[Greeter](vedio.WithScope(scope))
+
+`scope.OnClose` adds a function that is called when the scope is closed.
+
+## Names
+
+`WithName` registers several implementations of one interface:
+
+    vedio.RegisterFor[Greeter, englishGreeter](vedio.WithName("english"))
+    vedio.Resolve[Greeter](vedio.WithName("english"))
+
+An `Init` method asks for a named implementation with `Named`. The name is the name of a type:
+
+    type english string
+
+    func (s *service) Init(greeter vedio.Named[Greeter, english]) error {
+        s.greeter = greeter.Value
+        return nil
+    }
+
+`RegisterAnnonymous`, `ResolveAnnonymous` and `ResolveAnnonymousTo` identify a service only by its name, whatever its type is.
+
+## Settings
+
+| Variable | Effect |
+|---|---|
+| `AllowDuplicateRegistration` | A registration can replace an earlier one, for example in tests |
+| `AllowReadWithNoLock` | Resolves without a lock. Only safe if nothing is registered any more |
+
+## Limitations
+
+- There is one container for the whole program.
+- Generators that resolve types that need each other are not detected. For `Init` methods, `ErrCircularDependency` is returned.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Changelog](CHANGELOG.md) and [roadmap](ROADMAP.md)
+- [Contributing](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), [governance](GOVERNANCE.md), [maintainers](MAINTAINERS.md) and [adopters](ADOPTERS.md)
+- [Security](SECURITY.md) and [releases](RELEASE.md)
 
 ## License
 
-This project is licensed under the Apache License 2.0. See the [LICENSE](LICENSE) file for details.
-
-## Project Structure
-
-- `vedio.go`: core container implementation
-- `vedio_test.go`: unit tests for container behavior
-- `vedio_backbox_test.go`: integration-style behavior tests
+Vedio is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
